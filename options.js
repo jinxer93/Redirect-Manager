@@ -1,6 +1,6 @@
 "use strict";
 
-const State = { rules: [], editingRuleId: null, draggedRuleId: null, sourceDrafts: [] };
+const State = { rules: [], editingRuleId: null, draggedRuleId: null, sourceDrafts: [], editorSnapshot: "", returnFocus: null, closeTimer: null };
 const E = {};
 
 document.addEventListener("DOMContentLoaded", init);
@@ -8,9 +8,42 @@ document.addEventListener("DOMContentLoaded", init);
 async function init() {
     cacheElements();
     bindEvents();
-    State.rules = await RedirectStorage.loadRules();
-    renderRules();
-    await renderLogs();
+    chrome.storage.onChanged.addListener(handleStorageChange);
+    try {
+        State.rules = await RedirectStorage.loadRules();
+        renderRules();
+        await renderLogs();
+    } catch (error) {
+        showPageMessage(`Could not load your data: ${error.message}`, "error");
+    }
+}
+
+function handleStorageChange(changes, areaName) {
+    const rules = changes[RedirectStorage.RULES_KEY];
+    if (areaName === "sync" && rules) {
+        State.rules = RedirectStorage.normalizeRules(rules.newValue);
+        renderRules();
+    }
+    if (areaName === "local" && changes[RedirectStorage.LOGS_KEY]) renderLogs().catch(console.error);
+}
+
+// Applies a change to the stored rules. The page only updates if the save works.
+async function commitRules(change) {
+    try {
+        State.rules = await RedirectStorage.updateRules(change);
+        E["page-message"].hidden = true;
+        return { saved: true };
+    } catch (error) {
+        return { saved: false, error: error.message };
+    } finally {
+        renderRules();
+    }
+}
+
+async function commitFromList(change) {
+    const result = await commitRules(change);
+    if (!result.saved) showPageMessage(result.error, "error");
+    return result.saved;
 }
 
 function cacheElements() {
@@ -20,7 +53,8 @@ function cacheElements() {
         "rule-name", "rule-enabled", "destination", "source-list", "source-input", "add-source-button",
         "bulk-sources", "add-bulk-sources-button", "source-heading", "source-hint", "redirect-method",
         "top-level-only", "ignore-query-string", "ignore-fragment", "logging-enabled", "editor-message",
-        "test-url", "test-button", "test-result", "clear-logs-button", "log-list"
+        "test-url", "test-button", "test-result", "clear-logs-button", "log-list",
+        "app-shell", "page-message", "announcer", "import-dialog", "import-summary"
     ]) E[id] = document.getElementById(id);
     E.matchTypes = document.querySelectorAll('input[name="match-type"]');
     E.expandableSections = document.querySelectorAll(".bulk-section, .advanced-section");
@@ -28,9 +62,9 @@ function cacheElements() {
 
 function bindEvents() {
     E["new-rule-button"].addEventListener("click", openNewRule);
-    E["close-editor-button"].addEventListener("click", closeEditor);
-    E["cancel-button"].addEventListener("click", closeEditor);
-    E["editor-backdrop"].addEventListener("click", closeEditor);
+    E["close-editor-button"].addEventListener("click", requestCloseEditor);
+    E["cancel-button"].addEventListener("click", requestCloseEditor);
+    E["editor-backdrop"].addEventListener("click", requestCloseEditor);
     E["save-button"].addEventListener("click", saveRule);
     E["add-source-button"].addEventListener("click", addSingleSource);
     E["source-input"].addEventListener("keydown", event => { if (event.key === "Enter") { event.preventDefault(); addSingleSource(); } });
@@ -39,9 +73,16 @@ function bindEvents() {
     E["import-button"].addEventListener("click", () => E["import-file"].click());
     E["import-file"].addEventListener("change", importRules);
     E["export-button"].addEventListener("click", exportRules);
-    E["test-button"].addEventListener("click", evaluateTestUrl);
+    E["test-button"].addEventListener("click", () => evaluateTestUrl());
     E["test-url"].addEventListener("keydown", event => { if (event.key === "Enter") { event.preventDefault(); evaluateTestUrl(); } });
-    E["clear-logs-button"].addEventListener("click", async () => { await RedirectStorage.clearLogs(); await renderLogs(); });
+    E["clear-logs-button"].addEventListener("click", async () => {
+        try {
+            await RedirectStorage.clearLogs();
+            await renderLogs();
+        } catch (error) {
+            showPageMessage(`Could not clear the log: ${error.message}`, "error");
+        }
+    });
 
     E.expandableSections.forEach(section => {
         section.addEventListener("toggle", () => {
@@ -59,13 +100,25 @@ function bindEvents() {
         });
     });
 
-    document.addEventListener("keydown", event => { if (event.key === "Escape" && E["editor-drawer"].classList.contains("open")) closeEditor(); });
+    document.addEventListener("keydown", event => { if (event.key === "Escape" && E["editor-drawer"].classList.contains("open")) requestCloseEditor(); });
 }
 
 function renderRules() {
+    // Rebuilding the cards would otherwise drop keyboard focus.
+    const active = document.activeElement;
+    const focusedId = active?.closest?.(".rule-card")?.dataset.ruleId;
+    const focusedControl = active?.dataset?.control;
     E["rule-list"].replaceChildren();
     E["empty-state"].hidden = State.rules.length !== 0;
     State.rules.forEach((rule, index) => E["rule-list"].append(createRuleCard(rule, index)));
+    if (focusedId && focusedControl) focusCardControl(focusedId, focusedControl);
+}
+
+function focusCardControl(ruleId, control) {
+    const card = [...E["rule-list"].children].find(item => item.dataset.ruleId === ruleId);
+    const target = card?.querySelector(`[data-control="${control}"]`);
+    target?.focus();
+    return Boolean(target);
 }
 
 function createRuleCard(rule, index) {
@@ -73,17 +126,21 @@ function createRuleCard(rule, index) {
     card.dataset.ruleId = rule.id;
     card.draggable = true;
 
-    const drag = button("⋮⋮", "drag-handle", `Reorder ${rule.name}`);
+    const drag = button("⋮⋮", "drag-handle", `Reorder ${rule.name}, priority ${index + 1}. Use the up and down arrow keys.`);
+    drag.dataset.control = "drag";
+    drag.addEventListener("keydown", event => {
+        const step = { ArrowUp: -1, ArrowDown: 1 }[event.key];
+        if (!step) return;
+        event.preventDefault();
+        moveRuleByStep(rule.id, step);
+    });
     const toggleLabel = el("label", "switch");
     const toggle = document.createElement("input");
     toggle.type = "checkbox";
     toggle.checked = rule.enabled;
     toggle.setAttribute("aria-label", `Enable ${rule.name}`);
-    toggle.addEventListener("change", async () => {
-        rule.enabled = toggle.checked;
-        State.rules = await RedirectStorage.saveRules(State.rules);
-        renderRules();
-    });
+    toggle.dataset.control = "toggle";
+    toggle.addEventListener("change", () => toggleRule(rule, toggle.checked));
     toggleLabel.append(toggle, el("span", "switch-track"));
 
     const content = el("div", "rule-card-content");
@@ -102,10 +159,41 @@ function createRuleCard(rule, index) {
         actionButton("Test", () => testRule(rule)),
         actionButton("Delete", () => deleteRule(rule.id), "danger-small")
     );
+    for (const node of actions.children) {
+        node.dataset.control = node.textContent.toLowerCase();
+        node.setAttribute("aria-label", `${node.textContent} ${rule.name}`);
+    }
 
     card.append(drag, toggleLabel, content, actions);
     attachDrag(card);
     return card;
+}
+
+function toggleRule(rule, enabled) {
+    const cycle = RedirectMatcher.findCycle({ ...rule, enabled }, State.rules);
+    if (cycle) {
+        renderRules();
+        return showPageMessage(`"${rule.name}" was not enabled. These rules would redirect in an endless loop: ${cycle.join(" → ")}.`, "error");
+    }
+    return commitFromList(rules => {
+        const stored = rules.find(item => item.id === rule.id);
+        if (!stored) throw new Error("This rule no longer exists.");
+        stored.enabled = enabled;
+        return rules;
+    });
+}
+
+async function moveRuleByStep(id, step) {
+    const saved = await commitFromList(rules => {
+        const from = rules.findIndex(rule => rule.id === id);
+        const to = from + step;
+        if (from < 0 || to < 0 || to >= rules.length) return rules;
+        const [moved] = rules.splice(from, 1);
+        rules.splice(to, 0, moved);
+        return rules;
+    });
+    const index = State.rules.findIndex(rule => rule.id === id);
+    if (saved && index >= 0) E.announcer.textContent = `${State.rules[index].name} is now priority ${index + 1} of ${State.rules.length}.`;
 }
 
 function attachDrag(card) {
@@ -117,6 +205,8 @@ function attachDrag(card) {
     });
     card.addEventListener("dragend", clearDragStates);
     card.addEventListener("dragover", event => {
+        // Ignore text, links and files dragged in from elsewhere.
+        if (!State.draggedRuleId) return;
         event.preventDefault();
         if (card.dataset.ruleId === State.draggedRuleId) return;
         const before = event.clientY < card.getBoundingClientRect().top + card.offsetHeight / 2;
@@ -127,19 +217,21 @@ function attachDrag(card) {
         if (!card.contains(event.relatedTarget)) card.classList.remove("drag-over-before", "drag-over-after");
     });
     card.addEventListener("drop", async event => {
+        const draggedId = State.draggedRuleId;
+        if (!draggedId) return;
         event.preventDefault();
-        const draggedId = event.dataTransfer.getData("text/plain") || State.draggedRuleId;
         const targetId = card.dataset.ruleId;
-        if (!draggedId || draggedId === targetId) return clearDragStates();
+        if (draggedId === targetId) return clearDragStates();
         const before = event.clientY < card.getBoundingClientRect().top + card.offsetHeight / 2;
-        const from = State.rules.findIndex(rule => rule.id === draggedId);
-        const [moved] = State.rules.splice(from, 1);
-        let to = State.rules.findIndex(rule => rule.id === targetId);
-        if (!before) to += 1;
-        State.rules.splice(to, 0, moved);
-        State.rules = await RedirectStorage.saveRules(State.rules);
         clearDragStates();
-        renderRules();
+        await commitFromList(rules => {
+            const moved = rules.find(rule => rule.id === draggedId);
+            const others = rules.filter(rule => rule.id !== draggedId);
+            const target = others.findIndex(rule => rule.id === targetId);
+            if (!moved || target < 0) return rules;
+            others.splice(before ? target : target + 1, 0, moved);
+            return others;
+        });
     });
 }
 
@@ -165,6 +257,9 @@ function openEditRule(id) {
 }
 
 function openEditor() {
+    clearTimeout(State.closeTimer);
+    State.returnFocus = document.activeElement;
+    State.editorSnapshot = editorSnapshot();
     E["editor-backdrop"].hidden = false;
     E["editor-drawer"].hidden = false;
     requestAnimationFrame(() => {
@@ -172,14 +267,30 @@ function openEditor() {
         E["editor-drawer"].classList.add("open");
     });
     document.body.classList.add("drawer-open");
+    E["app-shell"].inert = true;
     E["rule-name"].focus();
 }
 
+function editorSnapshot() {
+    const { id, ...fields } = editorRule();
+    return JSON.stringify([fields, E["source-input"].value.trim(), E["bulk-sources"].value.trim()]);
+}
+
+function requestCloseEditor() {
+    if (editorSnapshot() !== State.editorSnapshot && !confirm("Discard your unsaved changes?")) return;
+    closeEditor();
+}
+
 function closeEditor() {
+    const ruleId = State.editingRuleId;
     E["editor-backdrop"].classList.remove("open");
     E["editor-drawer"].classList.remove("open");
     document.body.classList.remove("drawer-open");
-    setTimeout(() => {
+    E["app-shell"].inert = false;
+    if (State.returnFocus?.isConnected && State.returnFocus !== document.body) State.returnFocus.focus();
+    else if (!focusCardControl(ruleId, "edit")) E["new-rule-button"].focus();
+    State.returnFocus = null;
+    State.closeTimer = setTimeout(() => {
         E["editor-backdrop"].hidden = true;
         E["editor-drawer"].hidden = true;
     }, 180);
@@ -223,23 +334,28 @@ function matchType() {
 function updateSourceLabels() {
     const exact = matchType() === "exact";
     E["source-heading"].textContent = exact ? "Source URLs" : "Source hosts";
-    E["source-hint"].textContent = exact ? "Enter complete URL. Assumes https:// if not explicitly defined." : "Enter hosts such as bing.com or *.bing.com.";
+    E["source-hint"].textContent = exact ? "Enter complete URLs. https:// is assumed if you leave it out." : "Enter hosts such as bing.com or *.bing.com.";
     E["source-input"].placeholder = exact ? "https://example.com/" : "*.example.com";
 }
 
 function addSingleSource() {
-    const value = E["source-input"].value.trim();
-    if (!value) return;
-    State.sourceDrafts = RedirectValidator.cleanSources([...State.sourceDrafts, value]);
+    addSources([E["source-input"].value]);
     E["source-input"].value = "";
-    renderSources();
     E["source-input"].focus();
 }
 
 function addBulkSources() {
-    const values = E["bulk-sources"].value.split(/\r?\n/).map(item => item.trim()).filter(Boolean);
-    State.sourceDrafts = RedirectValidator.cleanSources([...State.sourceDrafts, ...values]);
+    addSources(E["bulk-sources"].value.split(/\r?\n/));
     E["bulk-sources"].value = "";
+}
+
+function addSources(values) {
+    const type = matchType();
+    const sources = [...State.sourceDrafts, ...values];
+    State.sourceDrafts = RedirectStorage.cleanSources(
+        type === "exact" ? sources.map(RedirectValidator.normalizeHttpUrl) : sources,
+        type
+    );
     renderSources();
 }
 
@@ -249,7 +365,7 @@ function editorRule() {
         name: E["rule-name"].value.trim(),
         enabled: E["rule-enabled"].checked,
         matchType: matchType(),
-        sources: RedirectValidator.cleanSources(State.sourceDrafts),
+        sources: RedirectStorage.cleanSources(State.sourceDrafts, matchType()),
         destination: E.destination.value.trim(),
         options: {
             topLevelOnly: E["top-level-only"].checked,
@@ -261,46 +377,36 @@ function editorRule() {
     };
 }
 
-function normalizeHttpUrl(value) {
-    const input = String(value || "").trim();
-    if (!input) return "";
-
-    return /^[a-z][a-z0-9+.-]*:/i.test(input)
-        ? input
-        : `https://${input}`;
-}
-
 async function saveRule() {
-    let pendingSource = E["source-input"].value.trim();
-
-    // Treat a value still present in the source input as implicitly added.
-    if (pendingSource) {
-        if (matchType() === "exact") {
-            pendingSource = normalizeHttpUrl(pendingSource);
-        }
-
-        State.sourceDrafts = RedirectValidator.cleanSources([
-            ...State.sourceDrafts,
-            pendingSource
-        ]);
-
-        E["source-input"].value = "";
-        renderSources();
-    }
-
-    // Browser-like convenience: assume HTTPS when no scheme is supplied.
-    E.destination.value = normalizeHttpUrl(E.destination.value);
+    // Text still waiting in the source fields counts as added.
+    addSources([E["source-input"].value, ...E["bulk-sources"].value.split(/\r?\n/)]);
+    E["source-input"].value = "";
+    E["bulk-sources"].value = "";
+    E.destination.value = RedirectValidator.normalizeHttpUrl(E.destination.value);
 
     const rule = editorRule();
     const validation = RedirectValidator.validateRule(rule, State.rules);
     if (!validation.valid) return showMessage(validation.errors.join("\n"), "error");
-    if (State.editingRuleId) {
-        const index = State.rules.findIndex(item => item.id === State.editingRuleId);
-        if (index >= 0) State.rules[index] = rule;
-    } else State.rules.push(rule);
-    State.rules = await RedirectStorage.saveRules(State.rules);
-    renderRules();
+
+    E["save-button"].disabled = true;
+    const result = await commitRules(rules => {
+        const index = rules.findIndex(item => item.id === rule.id);
+        if (index >= 0) rules[index] = rule;
+        else rules.push(rule);
+        return rules;
+    });
+    E["save-button"].disabled = false;
+
+    if (!result.saved) return showMessage(result.error, "error");
     closeEditor();
+    if (validation.warnings.length) showPageMessage(`Rule saved. ${validation.warnings.join(" ")}`, "warning");
+}
+
+function showPageMessage(message, type) {
+    E["page-message"].hidden = false;
+    E["page-message"].className = `editor-message page-message ${type}`;
+    E["page-message"].textContent = message;
+    E["page-message"].scrollIntoView({ block: "nearest" });
 }
 
 function showMessage(message, type) {
@@ -320,10 +426,12 @@ async function duplicateRule(id) {
         enabled: false
     });
 
-    const index = State.rules.findIndex(item => item.id === id);
-    State.rules.splice(index + 1, 0, copy);
-    State.rules = await RedirectStorage.saveRules(State.rules);
-    renderRules();
+    const saved = await commitFromList(rules => {
+        const index = rules.findIndex(item => item.id === id);
+        rules.splice(index < 0 ? rules.length : index + 1, 0, copy);
+        return rules;
+    });
+    if (!saved) return;
 
     openEditRule(copy.id);
 }
@@ -331,63 +439,46 @@ async function duplicateRule(id) {
 async function deleteRule(id) {
     const rule = State.rules.find(item => item.id === id);
     if (!rule || !confirm(`Delete "${rule.name}"?`)) return;
-    State.rules = State.rules.filter(item => item.id !== id);
-    State.rules = await RedirectStorage.saveRules(State.rules);
-    renderRules();
+    await commitFromList(rules => rules.filter(item => item.id !== id));
 }
 
 function testRule(rule) {
     E["test-url"].value = rule.matchType === "exact" ? (rule.sources[0] || "") : `https://${String(rule.sources[0] || "").replace(/^\*\./, "www.")}/`;
-    evaluateTestUrl();
+    evaluateTestUrl(rule);
     E["test-url"].focus();
 }
 
-function normalizeTestUrl(value) {
-    const input = String(value || "").trim();
-    if (!input) return "";
-
-    return /^[a-z][a-z0-9+.-]*:\/\//i.test(input)
-        ? input
-        : `https://${input}`;
-}
-
-function evaluateTestUrl() {
-    const value = normalizeTestUrl(E["test-url"].value);
-
+// expectedRule is set when testing from a rule card.
+function evaluateTestUrl(expectedRule = null) {
+    const value = RedirectValidator.normalizeHttpUrl(E["test-url"].value);
     if (!RedirectValidator.isHttpUrl(value)) {
         return testResult("Enter a valid host or HTTP/HTTPS URL.", "error");
     }
-
     E["test-url"].value = value;
 
     const match = RedirectMatcher.findFirstMatch(value, State.rules, { frameId: 0 });
-    
-    if (!match) {
-        const disabledMatch = RedirectMatcher.findFirstMatch(
-            value, 
-            State.rules.filter(r => !r.enabled).map(r => ({ ...r, enabled: true })),
-			//State.rules.filter(r => !r.enabled), 
-            { frameId: 0 }
-        );
+    if (match) return showMatch(match, "matched", expectedRule);
 
-        if (disabledMatch) {
-            E["test-result"].className = "test-result disabled";
-            return E["test-result"].replaceChildren(
-                el("div", "", `Matched rule: ${disabledMatch.rule.name} (Disabled)`),
-                el("div", "", `Matched source: ${disabledMatch.matchedSource}`),
-                el("div", "", `Destination: ${disabledMatch.destination}`)
-            );
-        }
+    const disabledRules = State.rules.filter(rule => !rule.enabled).map(rule => ({ ...rule, enabled: true }));
+    const disabledMatch = RedirectMatcher.findFirstMatch(value, disabledRules, { frameId: 0 });
+    if (disabledMatch) return showMatch(disabledMatch, "disabled", expectedRule);
 
-        return testResult("No available rule matches this URL.", "no-match");
+    testResult("No available rule matches this URL.", "no-match");
+}
+
+function showMatch(match, type, expectedRule) {
+    const lines = [
+        `Matched rule: ${match.rule.name}${type === "disabled" ? " (Disabled)" : ""}`,
+        `Matched source: ${match.matchedSource}`,
+        `Destination: ${match.destination}`
+    ];
+    if (expectedRule && expectedRule.id !== match.rule.id) {
+        lines.push(expectedRule.enabled || type === "disabled"
+            ? `"${expectedRule.name}" is not used for this URL because "${match.rule.name}" has a higher priority.`
+            : `"${expectedRule.name}" is disabled, so "${match.rule.name}" is used.`);
     }
-
-    E["test-result"].className = "test-result matched";
-    E["test-result"].replaceChildren(
-        el("div", "", `Matched rule: ${match.rule.name}`),
-        el("div", "", `Matched source: ${match.matchedSource}`),
-        el("div", "", `Destination: ${match.destination}`)
-    );
+    E["test-result"].className = `test-result ${type}`;
+    E["test-result"].replaceChildren(...lines.map(line => el("div", "", line)));
 }
 
 function testResult(text, type) {
@@ -412,25 +503,50 @@ async function importRules(event) {
     event.target.value = "";
     if (!file) return;
     try {
-        const parsed = JSON.parse(await file.text());
-        const raw = Array.isArray(parsed) ? parsed : parsed.rules;
-        if (!Array.isArray(raw)) throw new Error("The file does not contain a rules array.");
-        const imported = RedirectStorage.normalizeRules(raw);
-        for (const rule of imported) {
-            const validation = RedirectValidator.validateRule(rule, imported);
-            if (!validation.valid) throw new Error(`${rule.name}: ${validation.errors.join(" ")}`);
-        }
-        const replace = confirm("OK replaces existing rules. Cancel appends imported rules.");
-        if (replace) State.rules = imported;
-        else {
-            const ids = new Set(State.rules.map(rule => rule.id));
-            imported.forEach(rule => { if (ids.has(rule.id)) rule.id = RedirectStorage.createId(); State.rules.push(rule); });
-        }
-        State.rules = await RedirectStorage.saveRules(State.rules);
-        renderRules();
+        const imported = parseImport(await file.text());
+        const choice = await askImportMode(imported.length);
+        if (!choice) return;
+        const saved = await commitFromList(rules => {
+            const next = RedirectStorage.normalizeRules(choice === "replace" ? imported : [...rules, ...imported]);
+            // Appended rules can form loops with the rules already here.
+            next.slice(next.length - imported.length).forEach(rule => assertValidRule(rule, next));
+            return next;
+        });
+        if (saved) showPageMessage(`Imported ${countRules(imported.length)}.`, "success");
     } catch (error) {
-        alert(`Import failed: ${error.message}`);
+        showPageMessage(`Import failed: ${error.message}`, "error");
     }
+}
+
+function parseImport(text) {
+    let parsed;
+    try { parsed = JSON.parse(text); } catch { throw new Error("The file is not valid JSON."); }
+    const raw = Array.isArray(parsed) ? parsed : parsed?.rules;
+    if (!Array.isArray(raw)) throw new Error("The file does not contain a rules array.");
+    if (!raw.length) throw new Error("The file contains no rules.");
+    const invalid = raw.findIndex(item => !RedirectStorage.isObject(item));
+    if (invalid >= 0) throw new Error(`Entry ${invalid + 1} is not a rule.`);
+    const imported = RedirectStorage.normalizeRules(raw);
+    imported.forEach(rule => assertValidRule(rule, imported));
+    return imported;
+}
+
+function assertValidRule(rule, rules) {
+    const { valid, errors } = RedirectValidator.validateRule(rule, rules);
+    if (!valid) throw new Error(`${rule.name}: ${errors.join(" ")}`);
+}
+
+function countRules(count) {
+    return `${count} rule${count === 1 ? "" : "s"}`;
+}
+
+// Resolves to "replace", "append", or "" when cancelled.
+function askImportMode(count) {
+    const dialog = E["import-dialog"];
+    E["import-summary"].textContent = `The file contains ${countRules(count)}. You currently have ${countRules(State.rules.length)}.`;
+    dialog.returnValue = "";
+    dialog.showModal();
+    return new Promise(resolve => dialog.addEventListener("close", () => resolve(dialog.returnValue), { once: true }));
 }
 
 async function renderLogs() {

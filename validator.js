@@ -9,7 +9,17 @@ const RedirectValidator = (() => {
             return false;
         }
     }
-	
+
+    // Browser-like convenience: assume HTTPS when no scheme is supplied.
+    // "localhost:3000" is a host and port, not a "localhost:" scheme.
+    function normalizeHttpUrl(value) {
+        const input = String(value || "").trim();
+        if (!input) return "";
+        const hasPort = /^[^/:?#\s]+:\d+(?:[/?#]|$)/.test(input);
+        const hasScheme = /^[a-z][a-z0-9+.-]*:/i.test(input);
+        return hasScheme && !hasPort ? input : `https://${input}`;
+    }
+
     function isValidDestination(value) {
         const input = String(value || "").trim().toLowerCase();
 
@@ -26,27 +36,19 @@ const RedirectValidator = (() => {
         if (value.includes("/") || value.includes("?") || value.includes("#")) {
             return "Host rules must contain only a hostname.";
         }
-        const host = value.startsWith("*.") ? value.slice(2) : value;
-        const label = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?";
-        const hostnamePattern = new RegExp(`^(?=.{1,253}$)${label}(?:\\.${label})+$`, "i");
+        if (/:\d+$/.test(value)) return "Host rules match every port, so leave the port out.";
+        const wildcard = value.startsWith("*.");
+        const ascii = RedirectMatcher.normalizeHostSource(value);
+        const host = wildcard ? ascii.slice(2) : ascii;
+        // A wildcard needs a dot in its base, so "*.com" is refused.
+        if (wildcard && !host.includes(".")) return "Wildcards need a full domain, such as *.example.com.";
+        const label = "[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?";
+        const hostnamePattern = new RegExp(`^(?=.{1,253}$)${label}(?:\\.${label})*$`);
         return hostnamePattern.test(host) ? "" : "Enter a valid hostname such as bing.com or *.bing.com.";
     }
 
     function validateExactSource(source) {
         return isHttpUrl(source) ? "" : "Exact URL sources must begin with http:// or https://.";
-    }
-
-    function cleanSources(sources) {
-        const cleaned = [];
-        const seen = new Set();
-        for (const source of sources || []) {
-            const value = String(source).trim();
-            const key = value.toLowerCase();
-            if (!value || seen.has(key)) continue;
-            seen.add(key);
-            cleaned.push(value);
-        }
-        return cleaned;
     }
 
     function validateRule(rule, otherRules = []) {
@@ -63,6 +65,9 @@ const RedirectValidator = (() => {
 
         if (RedirectMatcher.destinationMatchesRule({ ...rule, enabled: true })) {
             errors.push("The destination matches this rule's source and would create a redirect loop.");
+        } else {
+            const cycle = RedirectMatcher.findCycle(rule, otherRules);
+            if (cycle) errors.push(`These rules would redirect in an endless loop: ${cycle.join(" → ")}.`);
         }
 
         if (otherRules.some((item) => item.id !== rule.id && item.name.trim().toLowerCase() === rule.name.trim().toLowerCase())) {
@@ -72,5 +77,5 @@ const RedirectValidator = (() => {
         return { valid: errors.length === 0, errors, warnings };
     }
 
-    return { isHttpUrl, isValidDestination, validateHostSource, validateExactSource, cleanSources, validateRule };
+    return { isHttpUrl, normalizeHttpUrl, isValidDestination, validateHostSource, validateExactSource, validateRule };
 })();

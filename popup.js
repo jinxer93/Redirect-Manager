@@ -3,7 +3,16 @@
 document.addEventListener("DOMContentLoaded", async () => {
     const list = document.getElementById("popup-rule-list");
     document.getElementById("manage-rules-button").addEventListener("click", () => chrome.runtime.openOptionsPage());
-    const rules = await RedirectStorage.loadRules();
+    const message = document.getElementById("popup-message");
+    const showError = text => { message.textContent = text; message.hidden = !text; };
+
+    let rules;
+    try {
+        rules = await RedirectStorage.loadRules();
+    } catch (error) {
+        showError(`Could not load rules: ${error.message}`);
+        return;
+    }
     if (!rules.length) {
         const empty = document.createElement("div");
         empty.className = "popup-empty";
@@ -25,8 +34,14 @@ document.addEventListener("DOMContentLoaded", async () => {
         toggle.type = "checkbox";
         toggle.checked = rule.enabled;
         toggle.addEventListener("change", async () => {
-            rule.enabled = toggle.checked;
-            await RedirectStorage.saveRules(rules);
+            const enabled = toggle.checked;
+            try {
+                await RedirectStorage.setRuleEnabled(rule.id, enabled);
+                showError("");
+            } catch (error) {
+                toggle.checked = !enabled;
+                showError(error.message);
+            }
         });
         row.append(text, toggle);
         list.append(row);

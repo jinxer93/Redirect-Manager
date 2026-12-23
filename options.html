@@ -7,7 +7,7 @@
   <link rel="stylesheet" href="options.css">
 </head>
 <body>
-  <div class="app-shell">
+  <div id="app-shell" class="app-shell">
     <header class="page-header">
       <div>
         <h1>Redirect Manager</h1>
@@ -20,12 +20,15 @@
       </div>
     </header>
 
+    <div id="page-message" class="editor-message page-message" role="status" hidden></div>
+    <div id="announcer" class="visually-hidden" aria-live="polite"></div>
+
     <main class="page-grid">
       <section class="panel rules-panel" aria-labelledby="rules-title">
         <div class="panel-heading">
           <div>
             <h2 id="rules-title">Rules</h2>
-            <p>Drag cards to change priority ↑↓ </p>
+            <p>Drag cards to change priority, or focus a handle and press ↑ or ↓</p>
           </div>
         </div>
         <div id="empty-state" class="empty-state" hidden>No rules configured.</div>
@@ -37,7 +40,7 @@
           <div class="panel-heading"><h2 id="tester-title">Test a URL</h2></div>
           <div class="panel-body">
             <div class="inline-form">
-              <input id="test-url" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="bing.com or https://www.bing.com/search?q=test">
+              <input id="test-url" type="text" aria-labelledby="tester-title" inputmode="url" autocomplete="off" spellcheck="false" placeholder="bing.com or https://www.bing.com/search?q=test">
               <button id="test-button" type="button" class="primary">Evaluate</button>
             </div>
             <div id="test-result" class="test-result" aria-live="polite">Enter a URL to see the first matching rule.</div>
@@ -56,9 +59,9 @@
   </div>
 
   <div id="editor-backdrop" class="drawer-backdrop" hidden></div>
-  <aside id="editor-drawer" class="editor-drawer" aria-labelledby="editor-title" hidden>
+  <aside id="editor-drawer" class="editor-drawer" role="dialog" aria-modal="true" aria-labelledby="editor-title" hidden>
     <div class="drawer-header">
-      <div><h2 id="editor-title">Edit rule</h2><p>Configure one or many sources for one destination.</p></div>
+      <div><h2 id="editor-title">Edit Rule</h2><p>Configure one or many sources for one destination.</p></div>
       <button id="close-editor-button" type="button" class="icon-button" aria-label="Close editor">×</button>
     </div>
 
@@ -87,11 +90,11 @@
 
       <details class="bulk-section">
         <summary>Bulk add sources</summary>
-		<div class="bulk-grid">
+        <div class="bulk-grid">
           <label for="bulk-sources">One source per line</label>
           <textarea id="bulk-sources" rows="5" placeholder="msn.com&#10;*.msn.com"></textarea>
           <button id="add-bulk-sources-button" type="button" class="secondary">Add sources</button>
-		</div>
+        </div>
       </details>
 
       <label for="destination">Destination URL</label>
@@ -106,9 +109,11 @@
             <option value="newTab">Open new tab and close original</option>
           </select>
           <label class="check-row"><input id="top-level-only" type="checkbox" checked> Top-level navigation only</label>
+          <p class="option-hint">If this is off, a matching frame embedded in any page redirects the whole tab.</p>
           <label class="check-row"><input id="ignore-query-string" type="checkbox"> Ignore query string for exact URLs</label>
           <label class="check-row"><input id="ignore-fragment" type="checkbox" checked> Ignore fragment for exact URLs</label>
           <label class="check-row"><input id="logging-enabled" type="checkbox"> Enable redirect logging</label>
+          <p class="option-hint">Logs stay on this device and leave out query strings. Private windows are never logged.</p>
         </div>
       </details>
     </div>
@@ -118,6 +123,19 @@
       <button id="save-button" type="button" class="primary">Save rule</button>
     </div>
   </aside>
+
+  <dialog id="import-dialog" class="import-dialog" aria-labelledby="import-title">
+    <form method="dialog">
+      <h2 id="import-title">Import rules</h2>
+      <p id="import-summary"></p>
+      <p>Replacing deletes your current rules. Only import files you trust, because rules decide which sites open.</p>
+      <div class="dialog-actions">
+        <button value="" class="secondary" autofocus>Cancel</button>
+        <button value="append" class="secondary">Append</button>
+        <button value="replace" class="danger-small">Replace all</button>
+      </div>
+    </form>
+  </dialog>
 
   <script src="storage.js"></script>
   <script src="matcher.js"></script>
