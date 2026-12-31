@@ -59,7 +59,7 @@ If the browser does not accept direct installation:
 Build the ZIP from a commit, so only extension files are included:
 
 ```
-git archive --format=zip --output=redirect-manager-v1.1.0.zip HEAD
+git archive --format=zip --output=redirect-manager-v1.1.1.zip HEAD
 ```
 
 To build a CRX, extract that ZIP into an empty folder, then:
