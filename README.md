@@ -18,7 +18,11 @@ A Manifest V3 extension for Chromium-based browsers to create and manage custom 
 - Add both `example.com` and `*.example.com` when the root domain and all subdomains must match.
 - `*.example.com` matches subdomains such as `test.example.com`, but not the root domain `example.com`.
 - Exact URL rules can optionally ignore query strings and URL fragments.
-- If any destination does not include a protocol, https:// is assumed.
+- If a destination or exact source does not include a protocol, https:// is assumed.
+- Rules that would redirect to each other in a loop cannot be saved. As a fallback, redirects stop after 5 in 10 seconds in the same tab.
+- With **Top-level navigation only** turned off, a matching frame embedded in any page redirects the whole tab.
+- Redirects start when a navigation begins, but the browser may already have contacted the original site. Do not rely on this extension to block a site.
+- Rules check the address a navigation starts with. A site reached through a server redirect, such as a short link, is not matched.
 
 ## Included Sample Rule
 
@@ -52,29 +56,43 @@ If the browser does not accept direct installation:
 
 ## Package the Extension
 
+Build the ZIP from a commit, so only extension files are included:
+
+```
+git archive --format=zip --output=redirect-manager-v1.1.1.zip HEAD
+```
+
+To build a CRX, extract that ZIP into an empty folder, then:
+
 1. Open `chrome://extensions` in a Chromium-based browser.
 2. Enable **Developer mode**.
 3. Select **Pack extension**.
-4. Choose the project folder as the extension root directory.
-5. Leave the private-key field empty when packaging the extension for the first time.
+4. Choose the extracted folder as the extension root directory. Do not choose the Git project folder.
+5. Leave the private-key field empty the first time. For updates, select your existing `.pem` file.
 
-Chromium generates:
-```
-redirect-manager.crx
-redirect-manager.pem
-```
-Keep the generated .pem file private and store it securely. Do not commit .pem files to Git.
+Chromium creates a `.crx` and, the first time, a `.pem` file next to the chosen folder.
+Keep the `.pem` file private, back it up, and store it outside the project folder. Do not commit it to Git.
 The same key is required to preserve the extension ID when packaging future updates.
+
+## Tests
+
+With Node.js installed, run:
+
+```
+node --test tests/*.test.js
+```
 
 ## Permissions
 
-Redirect Manager requests the following permissions:
+- `storage` to save rules and optional redirect logs.
+- `webNavigation` to detect matching navigations. The browser describes this as reading your browsing history.
 
-- `storage` to save rules, settings, and optional redirect logs.
-- `webNavigation` to detect matching browser navigations.
-- `tabs` to replace, create, or close tabs according to the selected redirect method.
-- `<all_urls>` to allow rules to match any HTTP and HTTPS hosts.
+The extension does not request access to page content.
 
-The `<all_urls>` permission produces a broad site-access warning. Redirect Manager requires this permission because source hosts are configured by the user and cannot be declared individually when the extension is packaged.
+## Data and Privacy
 
-All rule evaluation and redirect processing occur locally in the browser.
+- Rules are evaluated in the browser. The extension sends nothing to its developer or any other server.
+- Rules are saved in the browser's sync storage. If you sync extensions, your browser account copies them to your other devices.
+- Sync storage limits all rules together to 8 KB, roughly 25 small rules. The extension shows an error if a save does not fit.
+- Logging is off by default and set per rule. The last 100 entries stay on the device, without query strings or fragments. Private windows are never logged.
+- Only import rule files you trust, because rules decide which sites open.
